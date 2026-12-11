@@ -123,6 +123,7 @@ class TestAgentBuild(AgentCase):
         self.assertFalse(os.path.exists(self.path("a.py")))
 
     def test_build_loop_end_to_end(self):
+        self.config(depth="strict")
         self.locked_on_c01()
         first, second = self.results()
         self.assertTrue(first["error"])

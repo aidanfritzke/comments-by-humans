@@ -15,6 +15,11 @@ indentation languages without a parser:
   indentation, at a dedent below its own indentation (the enclosing scope
   ended), at a closing bracket that belongs to the enclosing scope, or at the
   next marker.
+
+Module languages (VHDL) are gated a whole module at a time. The first marker in
+such a file, with no code above it, is the module's top spot: its chunk runs to
+the end of the file. Each process, subprogram body and instantiation inside
+needs its own spot, nested in the top spot's chunk.
 """
 
 import hashlib
@@ -27,7 +32,8 @@ MARKER_RE = re.compile(r"\b(EXPLAIN|EXPLAINED)\(human\)\s+([cr]\d{2,})\b")
 class Lang:
     def __init__(self, name, line=(), block=None, quotes=("'", '"'), triple=(),
                  multiline_quotes=(), char_quote=False, shell_hash=False,
-                 markup=False, continuations=(), alt_blocks=(), alt_line=()):
+                 markup=False, continuations=(), alt_blocks=(), alt_line=(), nocase=False,
+                 module=False):
         self.name = name
         self.line = tuple(line)            # line comment prefixes
         self.block = block                 # (start, end) or None
@@ -41,6 +47,8 @@ class Lang:
         self.shell_hash = shell_hash       # '#' only starts a comment at a word start
         self.markup = markup
         self.continuations = tuple(continuations)
+        self.nocase = nocase               # keywords are case-insensitive
+        self.module = module               # gated a whole module at a time, under a top spot
 
     def placeholder(self, cid, indent="", block=None):
         """Lines of an empty placeholder for chunk `cid` (in `block` syntax when given)."""
@@ -85,6 +93,9 @@ LISP = Lang("lisp", line=(";;", ";"), quotes=('"',))
 HTML = Lang("html", block=("<!--", "-->"), markup=True, alt_blocks=(("/*", "*/"),), alt_line=("//",))
 ERLANG = Lang("erlang", line=("%",), quotes=('"',))
 MATLAB = Lang("matlab", line=("%",), quotes=("'", '"'), continuations=("else", "elseif", "end"))
+# VHDL-2008 also allows /* */ comments; placeholders use -- lines.
+VHDL = Lang("vhdl", line=("--",), alt_blocks=(("/*", "*/"),), quotes=('"',), char_quote=True,
+            continuations=("begin", "end", "elsif", "else", "when"), nocase=True, module=True)
 
 EXTENSIONS = {
     ".c": C, ".h": C, ".cc": C, ".cpp": C, ".cxx": C, ".hpp": C, ".hh": C, ".hxx": C,
@@ -100,7 +111,7 @@ EXTENSIONS = {
     ".lua": LUA, ".hs": HASKELL, ".elm": HASKELL, ".ml": OCAML, ".mli": OCAML,
     ".clj": LISP, ".cljs": LISP, ".el": LISP, ".lisp": LISP, ".scm": LISP, ".rkt": LISP,
     ".html": HTML, ".htm": HTML, ".vue": HTML, ".svelte": HTML,
-    ".erl": ERLANG, ".hrl": ERLANG,
+    ".erl": ERLANG, ".hrl": ERLANG, ".vhd": VHDL, ".vhdl": VHDL,
 }
 FILENAMES = {
     "Makefile": HASH, "makefile": HASH, "GNUmakefile": HASH, "Dockerfile": HASH,
@@ -348,7 +359,9 @@ def _is_continuation(stripped, lang):
     if lang.markup and stripped.startswith("</"):
         return True
     word = re.match(r"[A-Za-z_]+", stripped)
-    return bool(word) and word.group(0) in lang.continuations
+    if not word:
+        return False
+    return (word.group(0).lower() if lang.nocase else word.group(0)) in lang.continuations
 
 
 def _starts_with_closer(stripped):
@@ -393,11 +406,21 @@ def extent(lines, info, start, lang, marker_lines=frozenset()):
     return end
 
 
+def module_marker(lines, info, markers, lang):
+    """A module file's top spot: its first marker, when no code sits above it."""
+    if not lang.module or not markers:
+        return None
+    free = needs_no_chunk(lines, info, lang)
+    first = markers[0]
+    return first if all(free[k] for k in range(first.start)) else None
+
+
 def chunk_regions(lines, lang, info=None, markers=None):
     """Map chunk id -> (marker, code_start, code_end); code_start is None for an empty chunk."""
     info = info if info is not None else lex(lines, lang)
     markers = markers if markers is not None else find_markers(lines, lang)
     marker_lines = frozenset(m.start for m in markers)
+    top = module_marker(lines, info, markers, lang)
     regions = {}
     for m in markers:
         start = m.end + 1
@@ -406,8 +429,50 @@ def chunk_regions(lines, lang, info=None, markers=None):
         if start >= len(lines) or start in marker_lines:
             regions[m.cid] = (m, None, None)
             continue
+        if m is top:
+            end = max(i for i in range(start, len(lines)) if lines[i].strip())
+            regions[m.cid] = (m, start, end)
+            continue
         regions[m.cid] = (m, start, extent(lines, info, start, lang, marker_lines))
     return regions
+
+
+_VHDL_PROCESS = re.compile(r"^\s*(?:\w+\s*:\s*)?(?:postponed\s+)?process\b", re.I)
+_VHDL_SUBPROGRAM = re.compile(r"^\s*(?:(?:pure|impure)\s+)?(function|procedure)\s+\S", re.I)
+_VHDL_INSTANCE = re.compile(
+    r"^\s*\w+\s*:(?!=)\s*(?!(?:for|if|case|block|process|postponed|assert|with|while|loop)\b)\S", re.I)
+_VHDL_MAP = re.compile(r"\b(?:port|generic)\s+map\b", re.I)
+_VHDL_IS = re.compile(r"\bis\b", re.I)
+
+
+def _statement(info, i):
+    """Code from line i up to the first semicolon."""
+    parts = []
+    for li in info[i:]:
+        j = li.code.find(";")
+        parts.append(li.code if j < 0 else li.code[:j])
+        if j >= 0:
+            break
+    return " ".join(parts)
+
+
+def module_units(lines, lang, info=None):
+    """(line, kind) for each construct of a module file that needs its own spot."""
+    if lang is not VHDL:
+        return []
+    info = info if info is not None else lex(lines, lang)
+    found = []
+    for i, li in enumerate(info):
+        if not li.code.strip() or li.starts_inside:
+            continue
+        sub = _VHDL_SUBPROGRAM.match(li.code)
+        if _VHDL_PROCESS.match(li.code):
+            found.append((i, "process"))
+        elif sub and _VHDL_IS.search(_statement(info, i)):  # a body, not a declaration
+            found.append((i, sub.group(1).lower()))
+        elif _VHDL_INSTANCE.match(li.code) and _VHDL_MAP.search(_statement(info, i)):
+            found.append((i, "instantiation"))
+    return found
 
 
 def region_hash(lines, start, end, markers):
@@ -441,6 +506,9 @@ _IMPORT_RE = re.compile(
     )""", re.VERBOSE)
 
 
+_VHDL_CLAUSE = re.compile(r"^\s*(?:library|use|context)\s", re.I)
+
+
 def needs_no_chunk(lines, info, lang):
     """Per-line flags: True where a line is blank, a comment, or import-like boilerplate."""
     flags = []
@@ -458,7 +526,7 @@ def needs_no_chunk(lines, info, lang):
             import_depth = max(0, import_depth + bracket_delta(code))
             flags.append(True)
             continue
-        if _IMPORT_RE.match(line):
+        if _IMPORT_RE.match(line) or (lang is VHDL and _VHDL_CLAUSE.match(line)):
             import_depth = max(0, bracket_delta(code))
             flags.append(True)
             continue

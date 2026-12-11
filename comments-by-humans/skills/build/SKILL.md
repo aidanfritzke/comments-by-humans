@@ -1,6 +1,6 @@
 ---
 name: build
-description: Build a task with comments-by-humans. Claude writes the code one chunk at a time, and after each chunk a hook-enforced gate stops Claude until the human has explained that chunk, in their own words, in a comment above it. Use when the user asks to build or code something with comments-by-humans, to learn by explaining, or to prove they understand the code Claude writes.
+description: Build a task with comments-by-humans. Claude writes the code one chunk at a time (one whole module at a time in VHDL), and after each chunk a hook-enforced gate stops Claude until the human has explained that chunk, in their own words, in a comment above it. Use when the user asks to build or code something with comments-by-humans, to learn by explaining, or to prove they understand the code Claude writes.
 argument-hint: <task>
 ---
 
@@ -19,6 +19,9 @@ If the task is empty, continue the task shown in the status, or ask the human wh
 ## The loop
 
 1. If the status shows a current chunk, deal with it first (see Grading). Write nothing else until it passes.
+
+VHDL files (`.vhd`, `.vhdl`) follow the module loop in [VHDL modules](#vhdl-modules) instead of steps 2 to 4.
+
 2. Plan the task as a short list of chunks and share the plan in a few lines: name each chunk (for example the function it defines), but do not describe how it works, since that is what the human will explain. A chunk is one complete unit: a function, a procedure, a class or a small feature, never a fragment. Aim for about 40 lines (the `target_chunk_lines` setting), but always run a chunk to the end of its unit. Build a large feature as several functions, each its own chunk.
 3. Write ONE chunk with Write or Edit. Directly above it, put exactly one empty placeholder in the file's own comment syntax, using the next free id from the status (c01, c02, ...):
 
@@ -41,10 +44,48 @@ If the task is empty, continue the task shown in the status, or ask the human wh
 Whenever you run a gate command in a turn, run it before you write your message to the human, so your question or request is the last thing they read.
 5. Grade each submission (below). When the gate approves, go to step 3 for the next chunk.
 
+## VHDL modules
+
+In VHDL the unit is a whole module, not a chunk.
+
+1. Plan the task as a short list of modules and share it in a few lines, naming each module (its entity or package) without describing how it works.
+2. Write ONE whole module (entity and architecture, or package and package body) with a single Write. Put an EMPTY spot, in `--` comment syntax, in each of these places, using consecutive ids from the next free id:
+   - one at the very top of the file, above all code including `library` and `use` clauses: the module's overall summary and its high-level data flow;
+   - one directly above each process;
+   - one directly above each function or procedure body (not above a declaration in a package);
+   - one directly above each component or entity instantiation.
+
+   ```vhdl
+   -- EXPLAIN(human) c07
+   --
+   library ieee;
+   use ieee.std_logic_1164.all;
+
+   entity counter is
+   ...
+   architecture rtl of counter is
+   begin
+
+     -- EXPLAIN(human) c08
+     --
+     p_count : process (clk)
+   ```
+
+   Separate each process, subprogram and instantiation from the next statement with a blank line. The gate refuses a module that is missing any of these spots.
+3. The gate registers every spot and locks until all of them pass. Stop. End your turn by listing the spots (id and file:line, marking the top spot) and asking the human to explain the module in their own words in each spot, save the file, and send any message. Do not describe what the module does.
+4. Grade as below, with these differences:
+   - One message submits every filled spot. Grade each one. The top spot must also trace the module's high-level data flow (what enters, which processes and instances transform it, what leaves) at every depth.
+   - For EACH spot that falls short, ask one question about that spot, labeled with its id. Each spot has its own attempt count and hint level, which the gate shows.
+   - `light` or `normal`: approve each spot that meets the rubric, one `approve` command per spot, in any order.
+   - `strict`: approve nothing until every spot meets the rubric. Then run `followup` once with any spot's id and end your turn with ONE follow-up question about the module as a whole. When the human's answer shows understanding, approve every spot.
+5. When the last spot passes, the gate opens: write the next module.
+
+Changing a process, subprogram or instantiation later reopens its spot and the top spot, since the top spot covers the whole file.
+
 ## Rules for writing
 
 - Write code only with Write or Edit. Shell writes into source files are blocked, and subagents are gated the same way.
-- One new chunk per write. Every line of code you add must sit inside a chunk, under its placeholder.
+- One new chunk per write (one whole module per write in VHDL). Every line of code you add must sit inside a chunk, under its placeholder.
 - To change code that has no placeholder (code that existed before the gate), put a placeholder above the whole function you are changing. That function becomes a new chunk.
 - Changing an explained chunk, tagged `EXPLAINED(human)`, reopens its gate: the gate reverts the tag and the human updates their comment. Do not touch explained chunks without need.
 - Never edit, move or delete the human's comment text, and never change an `EXPLAIN`/`EXPLAINED` tag. The gate does that.
@@ -62,7 +103,7 @@ When the human sends a message while the gate is locked, the gate tells you whet
 | Connections | Names what it takes in, what it returns or changes, and what depends on it |
 | Catch | Notes one non-obvious point: an edge case, a failure mode or a tradeoff |
 
-- Depth `light` scores What and Why. `normal` scores all four. `strict` (the default) scores all four and adds one follow-up question answered in chat.
+- Depth `light` (the default) scores What and Why. `normal` scores all four. `strict` scores all four and adds one follow-up question answered in chat (one per module in VHDL).
 - A factually wrong claim fails the comment, whatever else it covers.
 - Length is not scored. A short comment that covers the criteria passes; a long one that paraphrases each line does not. The gate separately enforces `min_words`.
 - Judge understanding, not style or grammar.

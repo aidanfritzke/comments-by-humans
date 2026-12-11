@@ -42,13 +42,14 @@ DEFAULT_EXEMPT = [
     "**/.editorconfig", "**/.dockerignore", "**/LICENSE*",
 ]
 DEFAULT_CONFIG = {
-    "depth": "strict",
+    "depth": "light",
     "target_chunk_lines": 40,
     "min_words": 5,
     "exempt": DEFAULT_EXEMPT,
     "review": {"inline": False},
 }
 DEPTHS = ("light", "normal", "strict")
+MODULE_UNITS = "process, function or procedure body, and component instantiation"
 
 RUBRIC = {
     "light": "What and Why",
@@ -301,6 +302,32 @@ def current_chunk(state):
     if state["mode"] in ("build", "review") and state["queue"]:
         return state["chunks"].get(state["queue"][0])
     return None
+
+
+def is_module_file(rel):
+    """Files gated a whole module at a time (VHDL), under a top spot."""
+    import comments
+    lang = comments.language_for(rel)
+    return bool(lang and lang.module)
+
+
+def module_spots(state, ch):
+    """The pending spots of ch's module, in file order; just [ch] outside module files."""
+    if ch["id"].startswith("r") or not is_module_file(ch["file"]):
+        return [ch]
+    return [state["chunks"][c] for c in state["queue"] if state["chunks"][c]["file"] == ch["file"]]
+
+
+def module_top_id(gate, rel):
+    """The id of a module file's top spot, or None."""
+    import comments
+    path = gate.abs(rel)
+    lang = comments.language_for(rel)
+    if not lang or not lang.module or not os.path.isfile(path):
+        return None
+    lines = read_text(path).split("\n")
+    top = comments.module_marker(lines, comments.lex(lines, lang), comments.find_markers(lines, lang), lang)
+    return top.cid if top else None
 
 
 def get_chunk(state, cid):
@@ -593,10 +620,17 @@ def hook_pre_write(gate, state, payload):
             if lang.markup:
                 example += ("\nInside <script> or <style>, use the embedded language's syntax:\n"
                             + "\n".join(lang.placeholder(nid, block=("/*", "*/"))))
-            text += ("\n\nEvery new chunk of code needs exactly one EMPTY placeholder directly above "
-                     "it, one chunk per write. Next free id: %s. Placeholder for this file type:\n%s\n"
-                     "Changing code that has no placeholder? Put one above the whole function you are "
-                     "changing; that function becomes the chunk." % (nid, example))
+            if lang.module:
+                text += ("\n\nA %s file is written as a whole module in one write, with one EMPTY spot "
+                         "at the very top of the file, above all code, for the module's overall summary "
+                         "and high-level data flow, and one EMPTY spot directly above each %s. Next "
+                         "free id: %s. Spot for this file type:\n%s"
+                         % (lang.name.upper(), MODULE_UNITS, nid, example))
+            else:
+                text += ("\n\nEvery new chunk of code needs exactly one EMPTY placeholder directly above "
+                         "it, one chunk per write. Next free id: %s. Placeholder for this file type:\n%s\n"
+                         "Changing code that has no placeholder? Put one above the whole function you "
+                         "are changing; that function becomes the chunk." % (nid, example))
         hook_deny(text)
 
 
@@ -626,7 +660,7 @@ def check_build_write(state, rel, lang, old_text, new_text):
         if m.body:
             problems.append("the placeholder for %s is not empty; the assistant never writes the explanation, "
                             "the human does" % m.cid)
-    if len(added) > 1:
+    if len(added) > 1 and not lang.module:
         problems.append("this write adds %d placeholders (%s); write one chunk at a time"
                         % (len(added), ", ".join(m.cid for m in added)))
 
@@ -663,6 +697,14 @@ def check_build_write(state, rel, lang, old_text, new_text):
         _, s, e = regions[m.cid]
         if s is None or all(free[k] for k in range(s, e + 1)):
             problems.append("the placeholder for %s has no code directly under it" % m.cid)
+    if lang.module and any(not free[j] for j in added_lines):
+        if not comments.module_marker(new_lines, info, new_list, lang):
+            problems.append("a %s module needs one spot at the very top of the file, above all code, "
+                            "for its overall summary and high-level data flow" % lang.name.upper())
+        starts = {s for _, s, _ in regions.values()}
+        for i, kind in comments.module_units(new_lines, lang, info):
+            if i not in starts:
+                problems.append("the %s at line %d needs its own spot directly above it" % (kind, i + 1))
     return problems
 
 
@@ -760,6 +802,10 @@ def hook_post_write(gate, state, payload):
     if not new_ids and not regated:
         return
     parts = []
+    if lang.module and new_ids:
+        parts.append("New module in %s registered with %d spot%s."
+                     % (rel, len(new_ids), "" if len(new_ids) == 1 else "s"))
+        new_ids = []
     for cid in new_ids:
         parts.append("New chunk %s registered at %s." % (cid, where(state["chunks"][cid])))
     for cid in regated:
@@ -767,6 +813,16 @@ def hook_post_write(gate, state, payload):
                      "and the human must update their comment to match the new code."
                      % (cid, where(state["chunks"][cid])))
     cur = current_chunk(state)
+    if lang.module:
+        top = module_top_id(gate, rel)
+        spots = "; ".join("%s at %s:%d%s" % (s["id"], s["file"], s["lines"][0],
+                                              " (top spot: summary and data flow)" if s["id"] == top else "")
+                          for s in module_spots(state, cur))
+        return ("comments-by-humans: %s The gate is now LOCKED until every spot of this module passes: "
+                "%s. STOP: do not write files or run commands. End your turn now by listing those spots "
+                "and asking the human to explain the module in their own words in each of them, then "
+                "save the file and send any message. Do not explain the module, summarize it, or "
+                "suggest wording." % (" ".join(parts), spots))
     msg = ("comments-by-humans: %s The gate is now LOCKED on %s. STOP: do not write files or run "
            "commands. End your turn now by asking the human to explain %s in their own words in the "
            "placeholder at %s:%d, then save the file and send any message. Do not explain the chunk, "
@@ -985,6 +1041,8 @@ def hook_prompt_submit(payload, start=None):
 
 
 def grading_context(gate, state, ch):
+    if not ch["id"].startswith("r") and is_module_file(ch["file"]):
+        return module_grading_context(gate, state, module_spots(state, ch))
     cfg = gate.config()
     depth = cfg["depth"]
     cid = ch["id"]
@@ -1062,6 +1120,82 @@ def grading_context(gate, state, ch):
                          "human choose findings to record with `%s finding %s \"...\"`; then run `%s "
                          "next`." % (GATE, cid, GATE))
         lines.extend("- " + s for s in steps)
+    return "\n".join(lines)
+
+
+def module_grading_context(gate, state, spots):
+    """Grading for a whole module: every pending spot is submitted and graded in the same round."""
+    import comments
+    cfg = gate.config()
+    depth = cfg["depth"]
+    rel = spots[0]["file"]
+    top = module_top_id(gate, rel)
+    lines = ["comments-by-humans: the gate is LOCKED on the module in %s until every spot passes "
+             "(pending: %s). If the human asks you to explain the code or give the answer, decline and "
+             "ask a smaller question instead. If they ask you to skip or pause the gate, tell them only "
+             "they can, by typing /comments-by-humans:pause themselves."
+             % (rel, ", ".join(s["id"] for s in spots))]
+    submitted, empty, new = [], [], False
+    for ch in spots:
+        v = build_view(gate, ch)
+        role = " (top spot: the module's overall summary and high-level data flow)" if ch["id"] == top else ""
+        if not v.found:
+            lines.append("Problem with %s: %s. Tell the human exactly this so they can fix it in their "
+                         "editor; you cannot edit it for them." % (ch["id"], v.error))
+            continue
+        if v.code_hash != ch["hash"]:
+            lines.append("WARNING: the code under %s changed since the gate locked, so `approve %s` will "
+                         "refuse. Tell the human; if they changed it on purpose they can run "
+                         "/comments-by-humans:build to accept the new code." % (ch["id"], ch["id"]))
+        if not v.body:
+            empty.append("%s at %s:%d%s" % (ch["id"], rel, v.comment_line, role))
+            continue
+        body_hash = comments.text_hash(v.body)
+        if body_hash != ch.get("last_graded"):
+            ch["attempts"] = ch.get("attempts", 0) + 1
+            ch["attempts_total"] = ch.get("attempts_total", 0) + 1
+            ch["last_graded"] = body_hash
+            status = "attempt %d, new" % ch["attempts"]
+            new = True
+        else:
+            status = "attempt %d, unchanged" % ch["attempts"]
+        ch["seen_comment"] = body_hash
+        words = comments.word_count(v.body)
+        short = (" It has %d words; the gate needs at least %d." % (words, cfg["min_words"])
+                 if words < cfg["min_words"] else "")
+        submitted.append("%s at %s:%d%s · %s · hint level %d of 3.%s\n<<<\n%s\n>>>"
+                         % (ch["id"], rel, v.comment_line, role, status, min(3, ch["attempts"]), short,
+                            v.body))
+    if submitted:
+        lines.append("Submitted spots (depth=%s, scores %s):\n%s"
+                     % (depth, RUBRIC[depth], "\n".join(submitted)))
+    asked = all(ch.get("followup_prompt") is not None for ch in spots)
+    if asked and not new and not empty:
+        lines.append("You asked the module's follow-up question; this message should hold the human's "
+                     "answer. If it shows they understand the module, run `%s approve <id>` for each "
+                     "spot, one command per spot. If not, ask one more question about the module (never "
+                     "the answer)." % GATE)
+    elif submitted:
+        steps = ["Grade each submitted spot against the rubric in the build skill. The top spot must "
+                 "also trace the module's high-level data flow (what enters, which processes and "
+                 "instances transform it, what leaves), at every depth. A factually wrong claim fails a "
+                 "spot whatever else it covers. Length is not scored.",
+                 "For EACH spot that falls short: ask exactly ONE question about that spot, labeled with "
+                 "its id, aimed at its weakest criterion and pitched at its hint level (1: an open "
+                 "question, 2: a pointer to a specific line, 3: a concrete scenario). Never state the "
+                 "answer, never rewrite or dictate a comment, and never explain the code."]
+        if depth == "strict" and not asked:
+            steps.append("Approve nothing yet. Once EVERY spot meets the rubric, run `%s followup %s` "
+                         "once, then end your turn with ONE follow-up question about the module as a "
+                         "whole as the last thing in your message." % (GATE, spots[0]["id"]))
+        else:
+            steps.append("For each spot that meets the rubric: run `%s approve <id>`, one command per "
+                         "spot." % GATE)
+        lines.extend("- " + s for s in steps)
+    if empty:
+        lines.append("Still empty: %s. %s the human to write their explanation in each, in their own "
+                     "words, save, and send any message. Never explain the code or hint at wording."
+                     % ("; ".join(empty), "Also remind" if submitted else "Do not write code. Remind"))
     return "\n".join(lines)
 
 
@@ -1527,9 +1661,10 @@ def _require_current(state, cid):
     if ch["status"] != "pending":
         raise Refusal("%s is not waiting for an explanation (status: %s)" % (cid, ch["status"]))
     cur = current_chunk(state)
-    if not cur or cur["id"] != cid:
+    allowed = [c["id"] for c in module_spots(state, cur)] if cur else []
+    if cid not in allowed:
         raise Refusal("%s is not the current chunk; the current chunk is %s"
-                      % (cid, cur["id"] if cur else "none"))
+                      % (cid, " or ".join(allowed) or "none"))
     return ch
 
 
@@ -1542,14 +1677,22 @@ def cmd_followup(gate, state, args):
         raise Refusal("depth is %s, so no follow-up is needed; approve when the rubric is met"
                       % cfg["depth"])
     import comments
-    v = view_of(gate, state, ch)
-    if not v.found or not v.body:
-        raise Refusal("the comment for %s is empty; the follow-up comes after the comment meets the "
-                      "rubric" % ch["id"])
-    if ch.get("seen_comment") != comments.text_hash(v.body):
-        raise Refusal("the human has not submitted this version of the comment yet")
-    ch["followup_prompt"] = state["prompt_count"]
+    spots = module_spots(state, ch)
+    for s in spots:
+        v = view_of(gate, state, s)
+        if not v.found or not v.body:
+            raise Refusal("the comment for %s is empty; the follow-up comes after %s meets the rubric"
+                          % (s["id"], "every spot of the module" if len(spots) > 1 else "the comment"))
+        if s.get("seen_comment") != comments.text_hash(v.body):
+            raise Refusal("the human has not submitted this version of the comment for %s yet" % s["id"])
+    for s in spots:
+        s["followup_prompt"] = state["prompt_count"]
     gate.save(state)
+    if len(spots) > 1:
+        print("Follow-up recorded for the module in %s. End your turn and wait for the human's answer; "
+              "then grade it and, if it shows understanding, run `%s approve <id>` for each spot: %s."
+              % (ch["file"], GATE, ", ".join(s["id"] for s in spots)))
+        return
     print("Follow-up recorded for %s. End your turn and wait for the human's answer; then grade it "
           "and run `%s approve %s` if it shows understanding." % (ch["id"], GATE, ch["id"]))
 
@@ -1605,11 +1748,15 @@ def cmd_approve(gate, state, args):
     msg = "Approved %s after %d attempt%s; its tag is now EXPLAINED(human)." % (
         ch["id"], ch["attempts"], "" if ch["attempts"] == 1 else "s")
     nxt = current_chunk(state)
-    if nxt:
+    if nxt and nxt["file"] == ch["file"] and is_module_file(ch["file"]):
+        msg += (" The gate stays LOCKED until the rest of the module passes: %s."
+                % ", ".join(s["id"] for s in module_spots(state, nxt)))
+    elif nxt:
         msg += (" The gate stays LOCKED on %s (%s): ask the human to explain it before you continue."
                 % (nxt["id"], where(nxt)))
     else:
-        msg += " The gate is open: continue with the next chunk (next free id: %s)." % next_free_id(state)
+        msg += " The gate is open: continue with the next %s (next free id: %s)." % (
+            "module" if is_module_file(ch["file"]) else "chunk", next_free_id(state))
     print(msg)
 
 

@@ -261,6 +261,7 @@ class TestBuildLoop(GateCase):
         self.assertFalse(self.state()["locked"])
 
     def test_full_loop_strict(self):
+        self.config(depth="strict")
         out = self.locked_on_c01()
         self.assertIn("LOCKED on c01", out)
         st = self.state()
@@ -592,6 +593,174 @@ class TestLauncher(GateCase):
 
 
 # ---------------------------------------------------------------------------
+# VHDL: a whole module per write, under a top spot
+
+
+COUNTER = """-- EXPLAIN(human) c01
+--
+library ieee;
+use ieee.std_logic_1164.all;
+use ieee.numeric_std.all;
+
+entity counter is
+  port (
+    clk  : in  std_logic;
+    rst  : in  std_logic;
+    q    : out std_logic_vector(7 downto 0);
+    tick : out std_logic
+  );
+end entity counter;
+
+architecture rtl of counter is
+  signal count : unsigned(7 downto 0);
+
+  -- EXPLAIN(human) c02
+  --
+  function all_ones(v : unsigned) return boolean is
+  begin
+    return v = (v'range => '1');
+  end function;
+begin
+
+  -- EXPLAIN(human) c03
+  --
+  p_count : process (clk)
+  begin
+    if rising_edge(clk) then
+      if rst = '1' then
+        count <= (others => '0');
+      else
+        count <= count + 1;
+      end if;
+    end if;
+  end process p_count;
+
+  -- EXPLAIN(human) c04
+  --
+  u_edge : entity work.edge_detect
+    port map (
+      clk => clk,
+      d   => count(7),
+      o   => tick
+    );
+
+  q <= std_logic_vector(count);
+end architecture rtl;
+"""
+SPOT_TEXT = {
+    "c01": "-- An 8-bit counter. Data flow: clk and rst drive p_count, which updates count;\n"
+           "-- count feeds q directly and its top bit feeds u_edge, which drives tick.\n",
+    "c02": "-- Reports whether every bit of v is 1, so callers can spot the wrap point.\n",
+    "c03": "-- Counts up on each rising clock edge and clears to zero while rst is high.\n",
+    "c04": "-- Turns the top bit of count into a one-cycle tick pulse on each rising edge.\n",
+}
+
+
+class TestModule(GateCase):
+    def fill(self, *cids):
+        """The human writes their explanations into the module's spots."""
+        import re
+        src = self.read("counter.vhd")
+        for cid in cids:
+            m = re.search(r"^( *)-- EXPLAIN\(human\) %s\n *--\n" % cid, src, re.M)
+            self.assertIsNotNone(m, cid)
+            text = "".join(m.group(1) + line + "\n" for line in SPOT_TEXT[cid].splitlines())
+            src = src[:m.start()] + "%s-- EXPLAIN(human) %s\n%s" % (m.group(1), cid, text) + src[m.end():]
+        self.put("counter.vhd", src)
+
+    def locked_on_module(self, depth="light"):
+        self.config(depth=depth)
+        self.expand("build", "an 8-bit counter")
+        return self.write("counter.vhd", COUNTER)
+
+    def test_a_module_needs_every_spot(self):
+        self.config(depth="light")
+        self.expand("build")
+        no_top = COUNTER.replace("-- EXPLAIN(human) c01\n--\n", "")
+        self.assertIn("very top of the file", self.write("counter.vhd", no_top, expect_ok=False))
+        no_process = COUNTER.replace("  -- EXPLAIN(human) c03\n  --\n", "")
+        err = self.write("counter.vhd", no_process, expect_ok=False)
+        self.assertIn("the process at line 27 needs its own spot", err)
+        no_instance = COUNTER.replace("  -- EXPLAIN(human) c04\n  --\n", "")
+        self.assertIn("the instantiation at line", self.write("counter.vhd", no_instance, expect_ok=False))
+        no_function = COUNTER.replace("  -- EXPLAIN(human) c02\n  --\n", "")
+        self.assertIn("the function at line", self.write("counter.vhd", no_function, expect_ok=False))
+        self.assertFalse(self.state()["queue"])
+
+    def test_one_write_locks_the_whole_module(self):
+        out = self.locked_on_module()
+        self.assertIn("every spot of this module", out)
+        for cid in ("c01", "c02", "c03", "c04"):
+            self.assertIn(cid, out)
+        self.assertIn("c01 at counter.vhd:1 (top spot", out)
+        self.assertEqual(self.state()["queue"], ["c01", "c02", "c03", "c04"])
+        self.assertEqual(self.state()["chunks"]["c01"]["lines"], [1, 50])
+        self.write("next.vhd", COUNTER.replace("counter", "other"), expect_ok=False)
+
+    def test_one_message_submits_every_spot(self):
+        self.locked_on_module()
+        self.fill("c01", "c03")
+        ctx = self.say()
+        self.assertIn("Submitted spots", ctx)
+        self.assertIn("c01 at counter.vhd:1 (top spot", ctx)
+        self.assertIn("c03 at counter.vhd:", ctx)
+        self.assertIn("Still empty: c02", ctx)
+        self.assertIn("For EACH spot that falls short", ctx)
+        # Any submitted spot of the module can pass, in any order; empty ones cannot.
+        self.assertEqual(self.cli("approve", "c03")[0], 0)
+        code, out = self.cli("approve", "c02")
+        self.assertEqual(code, 1)
+        self.assertIn("empty placeholder", out)
+        self.fill("c02", "c04")
+        ctx = self.say()
+        self.assertNotIn("c03 at", ctx)
+        for cid in ("c01", "c02"):
+            code, out = self.cli("approve", cid)
+            self.assertEqual(code, 0, out)
+            self.assertIn("rest of the module", out)
+        code, out = self.cli("approve", "c04")
+        self.assertEqual(code, 0, out)
+        self.assertIn("gate is open: continue with the next module", out)
+        self.assertIn("EXPLAINED(human) c01", self.read("counter.vhd"))
+        self.assertFalse(self.state()["queue"])
+        self.assertEqual(len([e for e in self.log() if e["event"] == "passed"]), 4)
+
+    def test_strict_asks_one_followup_per_module(self):
+        self.locked_on_module(depth="strict")
+        self.fill("c01", "c02", "c03")
+        ctx = self.say()
+        self.assertIn("Approve nothing yet", ctx)
+        code, out = self.cli("followup", "c01")
+        self.assertEqual(code, 1)
+        self.assertIn("c04 is empty", out)
+        self.fill("c04")
+        self.say()
+        code, out = self.cli("approve", "c02")
+        self.assertEqual(code, 1)
+        self.assertIn("follow-up", out)
+        code, out = self.cli("followup", "c01")
+        self.assertEqual(code, 0, out)
+        self.assertIn("for each spot: c01, c02, c03, c04", out)
+        self.assertEqual(self.cli("approve", "c02")[0], 1)  # not answered yet
+        self.assertIn("this message should hold the human's answer", self.say("It wraps to zero."))
+        for cid in ("c01", "c02", "c03", "c04"):
+            self.assertEqual(self.cli("approve", cid)[0], 0, cid)
+        self.assertFalse(self.state()["queue"])
+
+    def test_changing_a_process_reopens_it_and_the_top_spot(self):
+        self.locked_on_module()
+        self.fill("c01", "c02", "c03", "c04")
+        self.say()
+        for cid in ("c01", "c02", "c03", "c04"):
+            self.cli("approve", cid)
+        out = self.edit("counter.vhd", "count <= count + 1;", "count <= count + 2;")
+        self.assertIn("LOCKED", out)
+        self.assertEqual(self.state()["queue"], ["c01", "c03"])
+        self.assertIn("EXPLAIN(human) c03", self.read("counter.vhd"))
+        self.assertIn("EXPLAINED(human) c02", self.read("counter.vhd"))
+
+
+# ---------------------------------------------------------------------------
 # Milestone 4: review mode
 
 APP = '''"""Tiny app."""
@@ -805,6 +974,20 @@ class TestComments(unittest.TestCase):
         units = comments.units(lines, comments.language_for("a.py"), target=40)
         self.assertEqual(len(units), 4)
         self.assertEqual(units[0][0], 0)
+
+    def test_vhdl_module_regions_and_units(self):
+        lines = COUNTER.split("\n")
+        lang = comments.language_for("counter.vhd")
+        self.assertTrue(lang.module)
+        regions = {cid: (s + 1, e + 1) for cid, (_, s, e) in comments.chunk_regions(lines, lang).items()}
+        self.assertEqual(regions, {"c01": (3, 50), "c02": (21, 24), "c03": (29, 38), "c04": (42, 47)})
+        units = [(i + 1, kind) for i, kind in comments.module_units(lines, lang)]
+        self.assertEqual(units, [(21, "function"), (29, "process"), (42, "instantiation")])
+        # Declarations, ports and labeled generates are not units; keywords are case-insensitive.
+        src = ("PACKAGE p IS\n  FUNCTION f(x : INTEGER) RETURN INTEGER;\nEND PACKAGE;\n"
+               "g : FOR i IN 0 TO 1 GENERATE\n  u : ENTITY work.x PORT MAP (a => b);\nEND GENERATE;\n")
+        found = comments.module_units(src.split("\n"), lang)
+        self.assertEqual([(i + 1, k) for i, k in found], [(5, "instantiation")])
 
     def test_hash_ignores_nested_marker_comments(self):
         lang = comments.language_for("a.py")

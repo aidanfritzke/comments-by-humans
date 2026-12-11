@@ -33,7 +33,7 @@ Target: $ARGUMENTS
 | Connections | Names what it takes in, what it returns or changes, and what depends on it |
 | Catch | Notes one non-obvious point: an edge case, a failure mode or a tradeoff |
 
-Depth `light` scores What and Why, `normal` all four, and `strict` (the default) all four plus one follow-up question answered in chat. A factually wrong claim fails the explanation whatever else it covers. Length is not scored; the gate enforces `min_words`.
+Depth `light` (the default) scores What and Why, `normal` all four, and `strict` all four plus one follow-up question answered in chat. A factually wrong claim fails the explanation whatever else it covers. Length is not scored; the gate enforces `min_words`.
 
 ## Questioning rules
 

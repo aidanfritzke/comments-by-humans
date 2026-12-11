@@ -4,6 +4,8 @@ The model writes the code. You explain it.
 
 comments-by-humans stops an AI coding assistant after every chunk of code it writes until you have explained that chunk, in your own words, in a comment above it. The assistant grades your comment against a fixed rubric and, when it falls short, asks one question at a time until it passes, without ever giving you the answer. The stop is enforced mechanically, not by a prompt: while a comment is pending, the assistant's write and shell tools are denied.
 
+VHDL is gated a whole module at a time: Claude writes the entire module with an empty spot at the top for its overall summary and data flow, and one above each process, function and component instantiation, and the gate stays locked until every spot passes.
+
 The same loop pointed at existing code is a review tool: the gate walks a path or a diff one chunk at a time, in construction order, and writes a review report.
 
 It runs two ways, on one gate engine (`scripts/gate.py`):
@@ -86,8 +88,26 @@ The agent and the plugin share the gate, the state in `.comments-by-humans/`, th
 
 3. The gate locks. Claude stops and asks you to explain the chunk.
 4. You type your explanation into the placeholder in your own editor, save, and send any message.
-5. Claude grades it. If it falls short, Claude asks one question and you revise. At the default `strict` depth, a passing comment also draws one follow-up question that you answer in chat.
+5. Claude grades it. If it falls short, Claude asks one question and you revise. At `strict` depth, a passing comment also draws one follow-up question that you answer in chat.
 6. When it passes, Claude runs `gate approve`. The gate checks what Claude cannot fake, rewrites the tag to `EXPLAINED(human) c07`, and opens. Your comment stays in the code as documentation, and the tag lets an audit find every explained chunk.
+
+### VHDL modules
+
+In `.vhd` and `.vhdl` files the unit is a whole module, written in one go:
+
+1. Claude writes the entire module (entity and architecture, or package and body) in one write, with an empty `--` spot in each of these places:
+   - **Top of the file**, above all code: the module's overall summary and its high-level data flow (what enters, which processes and instances transform it, what leaves).
+   - **Each process.**
+   - **Each function or procedure body.**
+   - **Each component or entity instantiation.**
+
+   The gate refuses a module that is missing any of these spots.
+2. The gate locks until every spot passes.
+3. You fill in the spots, save, and send any message. One message submits every filled spot.
+4. Claude grades each spot and asks one question for each spot that falls short. At `light` and `normal`, each spot passes as soon as it meets the rubric. At `strict`, Claude asks one follow-up question about the whole module once every spot meets the rubric.
+5. When the last spot passes, the gate opens and Claude writes the next module.
+
+The top spot covers the whole file, so changing any process later reopens both that process's spot and the top spot.
 
 ### The rubric
 
@@ -135,7 +155,7 @@ Edit `.comments-by-humans/config.json` (created with defaults on first use). Cla
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `depth` | `strict` | `light` scores What and Why. `normal` scores all four criteria. `strict` adds one follow-up question per chunk, answered in chat. |
+| `depth` | `light` | `light` scores What and Why. `normal` scores all four criteria. `strict` adds one follow-up question per chunk (per module in VHDL), answered in chat. |
 | `target_chunk_lines` | `40` | Target chunk size. A chunk always runs to the end of its function, procedure or feature. |
 | `min_words` | `5` | Shortest comment the gate accepts. |
 | `exempt` | lockfiles, build and codegen output, data, config and docs | Glob patterns Claude may write without a placeholder. |
@@ -155,6 +175,7 @@ To remove the gate from a project entirely, delete `.comments-by-humans/` yourse
 ## Limits
 
 - **Grading can be lenient, and it varies by model.** The gate guarantees that a comment exists and that you submitted it; only the model judges whether it is good. The rubric is fixed and strict depth adds a live follow-up. Run the eval suite below against the model you plan to use: it checks that weak and wrong comments are rejected.
+- **VHDL is read by pattern, not parsed.** The gate finds processes, subprogram bodies and instantiations line by line, and a spot's extent follows indentation and `begin`/`end`. Conventionally indented VHDL works; unusual layouts can make a spot cover more or less than intended. Review mode still walks VHDL chunk by chunk.
 - **Chunk extents are heuristic.** A chunk runs from its placeholder through the first statement below it, everything nested inside it, and any line glued to it without a blank line. This works across brace and indentation languages without a parser, but unusual layouts can make a chunk larger or smaller than intended.
 - **Shell writes are caught heuristically.** While unlocked, the Bash hook blocks redirects, `tee`, in-place `sed`/`perl`, copies and patches into source files. A determined script could still write a file in a way the heuristic misses. While locked, every command except the gate CLI is denied.
 - **Unknown file types are not gated.** Files whose comment syntax the plugin does not know are written freely and logged as ungated. Notebook edits are logged the same way.

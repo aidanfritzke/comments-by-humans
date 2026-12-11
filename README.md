@@ -2,7 +2,7 @@
 
 The model writes the code. You explain it.
 
-comments-by-humans stops an AI coding assistant after every chunk of code it writes until you have explained that chunk, in your own words, in a comment above it. The assistant grades your comment against a fixed rubric and asks one question at a time until it passes, without giving you the answer. The stop is enforced mechanically: while a comment is pending, the assistant's write and shell tools are denied. Pointed at existing code, the same loop becomes a chunk-by-chunk review tool.
+comments-by-humans stops an AI coding assistant after every chunk of code it writes until you have explained that chunk, in your own words, in a comment above it. The assistant grades your comment against a fixed rubric and asks one question at a time until it passes, without giving you the answer. The stop is enforced mechanically: while a comment is pending, the assistant's write and shell tools are denied. VHDL is gated a whole module at a time, with spots for the module summary and for each process, function and component instantiation. Pointed at existing code, the same loop becomes a chunk-by-chunk review tool.
 
 It runs two ways on one gate engine:
 
